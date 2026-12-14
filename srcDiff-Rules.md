@@ -1,6 +1,45 @@
 *srcDiff rules* are the domain knowledge that decides how a change is
 represented.
 
+## Why rules
+
+The smallest tree edit is oftentimes not the most understandable one. Take this
+example:
+
+<table>
+<tr><th>original.java</th><th>modified.java</th></tr>
+<tr>
+<td>
+
+```java
+public static boolean isStoragePolicyXAttr(XAttr xattr) {
+    return xattr != null && xattr.getNameSpace() == XAttrNS
+        && xattr.getName().equals(STORAGE_POLICY_XATTR_NAME);
+}
+```
+
+</td>
+<td>
+
+```java
+public static String getStoragePolicyXAttrPrefixedName() {
+    return XAttrHelper.getPrefixedName(XAttrNS,
+        STORAGE_POLICY_XATTR_NAME);
+}
+```
+
+</td>
+</tr>
+</table>
+
+A tree differencer minimizing edits can pair up whatever happens to be alike,
+such as `XAttr` with `String`, however, srcDiff instead reports one function deleted and
+another inserted:
+
+```xml
+<diff:delete type="replace"><function>...</function></diff:delete><diff:insert type="replace"><function>...</function></diff:insert>
+```
+
 ## Application
 
 srcDiff traverses both the original and modified [srcML](http://www.srcML.org)
@@ -31,6 +70,79 @@ chosen:
 Each outcome corresponds to a category of rules, all resting on a common
 similarity measure.
 
+For example, take this change:
+
+<table>
+<tr><th>Original</th><th>Modified</th></tr>
+<tr>
+<td>
+
+```cpp
+int foo = 42;
+```
+
+</td>
+<td>
+
+```cpp
+extern int foo = ANSWER;
+```
+
+</td>
+</tr>
+</table>
+
+The srcML trees of this is as follows:
+
+```mermaid
+graph TD
+    subgraph Original
+        a1[decl_stmt] --> a2[decl]
+        a2 --> a3[type] --> a4["name: int"]
+        a2 --> a5["name: foo"]
+        a2 --> a6[init]
+        a6 --> a7["="]
+        a6 --> a8[expr] --> a9["literal: 42"]
+    end
+    subgraph Modified
+        b1[decl_stmt] --> b2[decl]
+        b2 --> b3[type]
+        b3 --> b10["specifier: extern"]
+        b3 --> b4["name: int"]
+        b2 --> b5["name: foo"]
+        b2 --> b6[init]
+        b6 --> b7["="]
+        b6 --> b8[expr] --> b9["name: ANSWER"]
+    end
+```
+
+srcDiff then takes the `decl`, `type`, and `init` markers and matches them with
+their counterparts so that their children are compared in turn. The `specifier`
+exists only in the modified version. The two `expr` elements have no text in
+common and thus are not matched and instead one replaces the other. The result is a
+single tree (green inserted, red deleted, and the rest is common):
+
+```mermaid
+graph TD
+    c1[decl_stmt] --> c2[decl]
+    c2 --> c3[type]
+    c3 --> c10["specifier: extern"]:::ins
+    c3 --> c4["name: int"]
+    c2 --> c5["name: foo"]
+    c2 --> c6[init]
+    c6 --> c7["="]
+    c6 --> c8[expr]:::del --> c9["literal: 42"]:::del
+    c6 --> c11[expr]:::ins --> c12["name: ANSWER"]:::ins
+    classDef ins fill:#c8e6c9,stroke:#2e7d32,color:#000
+    classDef del fill:#ffcdd2,stroke:#c62828,color:#000
+```
+
+Which is written as:
+
+```xml
+<decl_stmt><decl><type><diff:insert><specifier>extern</specifier><diff:ws> </diff:ws></diff:insert><name>int</name></type> <name>foo</name> <init>= <diff:delete type="replace"><expr><literal type="number">42</literal></expr></diff:delete><diff:insert type="replace"><expr><name>ANSWER</name></expr></diff:insert></init></decl>;</decl_stmt>
+```
+
 ## Similarity
 
 Similarity is the decider on which category the change falls under. Two
@@ -51,6 +163,22 @@ A matched pair is diffed recursively, so a small edit inside of an
 otherwise unchanged function is reported precisely instead of as a wholesale
 replacement of said function.
 
+Some elements match even when little of their text does. An argument list is
+always matched, so adding the first argument to `update();` to get
+`update(true);` marks only the argument:
+
+```xml
+<expr_stmt><expr><call><name>update</name><argument_list>(<diff:insert><argument><expr><literal type="boolean">true</literal></expr></argument></diff:insert>)</argument_list></call></expr>;</expr_stmt>
+```
+
+Declarations with the same name are matched. Changing
+`QTextDocument * m_document;` to `QTextDocumentPtr m_document;` changes the type
+within one declaration:
+
+```xml
+<decl_stmt><decl><type><name><diff:delete type="replace">QTextDocument</diff:delete><diff:insert type="replace">QTextDocumentPtr</diff:insert></name><diff:delete><diff:ws> </diff:ws><modifier>*</modifier></diff:delete></type> <name>m_document</name></decl>;</decl_stmt>
+```
+
 ## Convertibility rules
 
 Convertibility rules apply when the two constructs have different element
@@ -70,6 +198,13 @@ construct-specific test:
 A conversion keeps the common parts of both constructs, so a `for` loop
 rewritten as a `while` with the same condition is shown as that targeted
 change rather than as two unrelated loops.
+
+A statement can also be converted. Changing `bool ok = openUrl(url);` into
+`openUrl(url);` turns a `decl_stmt` into an `expr_stmt` and keeps the call similar:
+
+```xml
+<diff:delete type="convert"><decl_stmt><diff:insert type="convert"><expr_stmt><diff:delete><decl><type><name>bool</name></type><diff:ws> </diff:ws><name>ok</name><diff:ws> </diff:ws><init>=<diff:ws> </diff:ws><diff:common><expr><call><name>openUrl</name><argument_list>(<argument><expr><name>url</name></expr></argument>)</argument_list></call></expr></diff:common></init></decl></diff:delete><diff:common>;</diff:common></expr_stmt></diff:insert></decl_stmt></diff:delete>
+```
 
 ## Nesting rules
 
@@ -94,6 +229,15 @@ Since a nesting is recognized only when the enclosed construct is
 present on both sides, wrapping a statement in a new conditional is recorded as
 an inserted `if` around common code, keeping the unchanged statement out of the
 change.
+
+For example, wrapping `delete m_document;` in `if (m_frames.isEmpty())`:
+
+```xml
+<diff:insert><if_stmt><if>if<diff:ws> </diff:ws><condition>(<expr><call><name><name>m_frames</name><operator>.</operator><name>isEmpty</name></name><argument_list>()</argument_list></call></expr>)</condition><diff:ws> </diff:ws><block>{<block_content><diff:ws>
+    </diff:ws><diff:common><expr_stmt><expr><operator>delete</operator> <name>m_document</name></expr>;</expr_stmt>
+</diff:common></block_content>}</block></if></if_stmt><diff:ws>
+</diff:ws></diff:insert>
+```
 
 ## Rule assignment
 
